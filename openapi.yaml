@@ -1,0 +1,442 @@
+openapi: 3.1.0
+
+info:
+  title: Cluenaut API
+  version: 0.1.0
+  license:
+    name: BSD-3-Clause
+    identifier: BSD-3-Clause
+  description: |
+    The API that Cluenaut clients call over HTTPS to link a device and upload captures.
+
+    Every call except `POST /api/token` sends the device token in an `Authorization: Bearer`
+    header. Responses with a body are JSON.
+
+servers:
+  - url: https://cluenaut.com
+    description: Production.
+
+security:
+  - deviceToken: []
+
+tags:
+  - name: Sign-in
+    description: Link a device via browser approval and manage its device token.
+  - name: Account
+    description: Inspect the signed-in account, upload limits, and quota.
+  - name: Upload
+    description: Upload game screenshots as notes or draft notes.
+
+paths:
+  /devices/authorize:
+    get:
+      tags: [Sign-in]
+      operationId: authorizeDevice
+      summary: Open the sign-in page in the browser
+      description: |
+        Not called directly by the client: the client opens this address in the system browser.
+        The user signs in with Google, if needed, and approves the PC. The browser then goes to
+        `redirect_uri` with `code` and `state`, or with `error=access_denied` and `state` if the
+        user refuses. The code works once, expires after 1 minute and returns only to the same PC.
+      security: []
+      parameters:
+        - name: response_type
+          in: query
+          required: true
+          schema: { const: code }
+        - name: client_id
+          in: query
+          required: true
+          description: Currently only `cluenaut-tray` is accepted, including for third-party clients.
+          schema: { const: cluenaut-tray }
+        - name: redirect_uri
+          in: query
+          required: true
+          description: A listener on the loopback address, with a port from the dynamic range.
+          schema:
+            type: string
+            examples: ["http://127.0.0.1:49200/callback"]
+        - name: code_challenge
+          in: query
+          required: true
+          description: The PKCE challenge.
+          schema: { type: string }
+        - name: code_challenge_method
+          in: query
+          required: true
+          schema: { const: S256 }
+        - name: state
+          in: query
+          required: true
+          description: A random value, returned unchanged.
+          schema: { type: string }
+        - name: device_name
+          in: query
+          required: true
+          description: The PC's name, shown on the approval page and in Settings.
+          schema: { type: string }
+      responses:
+        "200":
+          description: The sign-in or approval page, as HTML.
+          content:
+            text/html:
+              schema: { type: string }
+        "400":
+          description: A required parameter is missing or invalid.
+
+  /api/token:
+    post:
+      tags: [Sign-in]
+      operationId: exchangeCode
+      summary: Exchange a sign-in code for a device token
+      description: |
+        The only call made without a device token. It allows 5 failed attempts a minute from each
+        address, then answers 429.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: "#/components/schemas/TokenRequest"
+      responses:
+        "200":
+          description: The device token, the upload options and the latest app version.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TokenResponse"
+        "400":
+          description: |
+            A wrong, used or expired code or verifier gives `invalid_grant`. Other invalid requests
+            give another OAuth 2.0 error code.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OAuthError"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+    delete:
+      tags: [Sign-in]
+      operationId: signOut
+      summary: Sign out, revoking the device token
+      responses:
+        "204":
+          description: The token is revoked.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /api/me:
+    get:
+      tags: [Account]
+      operationId: getAccount
+      summary: Show the signed-in account, the upload options and the quota
+      description: |
+        The official tray app calls it at startup, every 15 minutes, when its window opens, and
+        while the quota is full.
+      responses:
+        "200":
+          description: The account.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Account"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /api/notes:
+    post:
+      tags: [Upload]
+      operationId: uploadCapture
+      summary: Upload a capture
+      description: |
+        The capture becomes an open note when its game is one of the user's, and a draft note
+        otherwise. Capture ids are unique per user, so a retry is safe: the second upload answers
+        200 and changes nothing, even if the note or draft was deleted since.
+
+        The 201, 200, 429 and 507 responses carry the quota, so the client can show it and stop
+        sending what would be refused.
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              $ref: "#/components/schemas/UploadRequest"
+            encoding:
+              image:
+                contentType: image/webp
+      responses:
+        "201":
+          description: The note or draft note is created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UploadResult"
+        "200":
+          description: This capture id was already uploaded; nothing changes.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UploadResult"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "413":
+          description: The image exceeds the maximum file size.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: image_too_large
+                message: The image is too large.
+        "422":
+          description: |
+            A value is missing or invalid, or the file is not an acceptable single-frame WebP image,
+            or it exceeds the maximum pixels.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: invalid_request
+                message: The request is invalid.
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "500":
+          description: The server failed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                code: server_error
+                message: Something went wrong.
+        "507":
+          description: The upload would exceed one of the tier's limits.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TierFull"
+
+components:
+  securitySchemes:
+    deviceToken:
+      type: http
+      scheme: bearer
+      description: |
+        An opaque device token of 256 random bits with a `gc_` prefix. It is valid until revoked,
+        or until it goes unused for 180 days. Never log it.
+
+  responses:
+    Unauthorized:
+      description: The token is missing, unknown or revoked.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            code: unauthorized
+            message: Sign in again.
+    RateLimited:
+      description: |
+        Too many requests. For the token, 5 failed attempts a minute from an address. For an
+        upload, 30 an hour from a device, and `retry_after` is the time until the oldest counted
+        upload leaves the window.
+      headers:
+        Retry-After:
+          description: The seconds to wait.
+          schema: { type: integer, minimum: 0 }
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/RateLimited"
+
+  schemas:
+    TokenRequest:
+      type: object
+      required: [grant_type, client_id, code, code_verifier, redirect_uri]
+      properties:
+        grant_type: { const: authorization_code }
+        client_id:
+          const: cluenaut-tray
+          description: Currently only `cluenaut-tray` is accepted, including for third-party clients.
+        code: { type: string }
+        code_verifier: { type: string, description: The PKCE verifier. }
+        redirect_uri: { type: string }
+
+    TokenResponse:
+      type: object
+      required: [access_token, token_type, latest_app_version, upload_options]
+      properties:
+        access_token:
+          type: string
+          pattern: "^gc_"
+        token_type: { const: Bearer }
+        latest_app_version:
+          type: string
+          description: Latest version of the official Windows tray app; other clients can ignore it.
+          examples: ["1.2.0"]
+        upload_options:
+          $ref: "#/components/schemas/UploadOptions"
+
+    Account:
+      type: object
+      required: [email, latest_app_version, upload_options, quota]
+      properties:
+        email:
+          type: string
+          format: email
+          description: Identifies the account on the PC, which ties captures to it.
+        latest_app_version:
+          type: string
+          description: Latest version of the official Windows tray app; other clients can ignore it.
+          examples: ["1.2.0"]
+        upload_options:
+          $ref: "#/components/schemas/UploadOptions"
+        quota:
+          $ref: "#/components/schemas/Quota"
+
+    UploadOptions:
+      type: object
+      description: |
+        Limits that protect the server. The WebP quality is chosen by the client and is not an
+        option.
+      required: [max_pixels, max_file_size]
+      properties:
+        max_pixels:
+          type: integer
+          minimum: 1
+          description: Width times height.
+          examples: [11059200]
+        max_file_size:
+          type: integer
+          minimum: 1
+          description: In bytes.
+          examples: [2097152]
+
+    Quota:
+      type: object
+      description: Where the account and the device stand against their limits.
+      required: [images, bytes, uploads]
+      properties:
+        images:
+          $ref: "#/components/schemas/Usage"
+        bytes:
+          $ref: "#/components/schemas/Usage"
+        uploads:
+          $ref: "#/components/schemas/UploadRate"
+
+    Usage:
+      type: object
+      required: [used, limit]
+      properties:
+        used: { type: integer, minimum: 0 }
+        limit: { type: integer, minimum: 0 }
+
+    UploadRate:
+      type: object
+      description: The device's uploads in the last hour.
+      required: [limit, remaining, resets_at]
+      properties:
+        limit:
+          type: integer
+          examples: [30]
+        remaining:
+          type: integer
+          minimum: 0
+        resets_at:
+          type: [string, "null"]
+          format: date-time
+          description: |
+            When the oldest counted upload leaves the window, or null when none counts.
+
+    UploadRequest:
+      type: object
+      required: [image, capture_id, executable_title, executable, captured_at]
+      properties:
+        image:
+          type: string
+          contentMediaType: image/webp
+          contentEncoding: binary
+          description: A single-frame lossy WebP image.
+        capture_id:
+          type: string
+          format: uuid
+          description: Created by the client, unique per user.
+        executable_title:
+          type: string
+          maxLength: 100
+        executable:
+          type: string
+          maxLength: 255
+          description: The executable's file name.
+        steam_title:
+          type: string
+          maxLength: 100
+          description: The title from the Steam library, when found.
+        captured_at:
+          type: string
+          format: date-time
+          description: ISO 8601, with its offset.
+
+    UploadResult:
+      type: object
+      required: [capture_id, quota]
+      properties:
+        capture_id:
+          type: string
+          format: uuid
+        quota:
+          $ref: "#/components/schemas/Quota"
+
+    Error:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+          enum:
+            - unauthorized
+            - image_too_large
+            - invalid_request
+            - rate_limited
+            - server_error
+            - tier_full
+        message: { type: string }
+
+    RateLimited:
+      allOf:
+        - $ref: "#/components/schemas/Error"
+        - type: object
+          properties:
+            code: { const: rate_limited }
+            retry_after:
+              type: integer
+              minimum: 0
+              description: |
+                The seconds to wait, equal to the `Retry-After` header. Only an upload's 429 has
+                it, with the quota.
+            quota:
+              $ref: "#/components/schemas/Quota"
+
+    TierFull:
+      allOf:
+        - $ref: "#/components/schemas/Error"
+        - type: object
+          required: [limit, quota]
+          properties:
+            code: { const: tier_full }
+            limit:
+              type: string
+              enum: [images, bytes]
+              description: The limit that was reached.
+            quota:
+              $ref: "#/components/schemas/Quota"
+
+    OAuthError:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+          examples: [invalid_grant]
