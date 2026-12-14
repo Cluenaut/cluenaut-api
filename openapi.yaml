@@ -240,7 +240,7 @@ components:
     RateLimited:
       description: |
         Too many requests. For the token, 5 failed attempts a minute from an address. For an
-        upload, 30 an hour from a device, and `retry_after` is the time until the oldest counted
+        upload, 60 an hour from a device, and `retry_after` is the time until the oldest counted
         upload leaves the window.
       headers:
         Retry-After:
@@ -340,7 +340,7 @@ components:
       properties:
         limit:
           type: integer
-          examples: [30]
+          examples: [60]
         remaining:
           type: integer
           minimum: 0
